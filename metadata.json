@@ -1,0 +1,6 @@
+{
+  "name": "Public Health Dialogue & Voices — EJPHCM",
+  "description": "Public Health Dialogue & Voices magazine, NMA TV hub, and El Roi Journal of Public Health and Community Medicine (EJPHCM), Department of Public Health and Community Medicine, ISTH.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
