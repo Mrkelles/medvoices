@@ -56,24 +56,87 @@ export function fetchPosts() {
   return apiRequest<{ posts: EditorialPost[] }>('/api/posts');
 }
 
-export function createEditorialPost(
-  token: string,
-  payload: {
-    title: string;
-    section: BlogSection;
-    subPillar: DialoguePillar | null;
-    excerpt: string;
-    bodyText: string;
-    pullQuote?: string;
-    authorName: string;
-    authorCredentials: string;
-    readingTime: string;
-  }
-) {
+export interface BlogPostPayload {
+  title: string;
+  section: BlogSection;
+  subPillar: DialoguePillar | null;
+  excerpt: string;
+  bodyHtml?: string;
+  bodyText?: string;
+  pullQuote?: string | null;
+  authorName: string;
+  authorCredentials: string;
+  imageUrl?: string | null;
+  imageCaption?: string | null;
+  readingTime?: string;
+  featured?: boolean;
+}
+
+export function createEditorialPost(token: string, payload: BlogPostPayload) {
   return apiRequest<{ post: EditorialPost }>('/api/posts', {
     method: 'POST',
     body: payload,
     token,
+  });
+}
+
+export function updateEditorialPost(
+  token: string,
+  postId: number,
+  payload: Partial<BlogPostPayload>
+) {
+  return apiRequest<{ post: EditorialPost }>(`/api/posts/${postId}`, {
+    method: 'PATCH',
+    body: payload,
+    token,
+  });
+}
+
+export function deleteEditorialPost(token: string, postId: number) {
+  return apiRequest<{ deleted: boolean }>(`/api/posts/${postId}`, {
+    method: 'DELETE',
+    token,
+  });
+}
+
+export function requestBlogImageUploadUrl(token: string, fileMime: string, fileSize: number) {
+  return apiRequest<{
+    mode: 'r2' | 'preview';
+    objectKey: string;
+    publicUrl: string;
+    uploadUrl: string;
+    expiresIn: number;
+  }>('/api/storage/blog-image-url', {
+    method: 'POST',
+    body: { fileMime, fileSize },
+    token,
+  });
+}
+
+export async function uploadBlogImageFile(
+  uploadUrl: string,
+  file: File,
+  onProgress?: (pct: number) => void
+): Promise<void> {
+  await new Promise<void>((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('PUT', uploadUrl, true);
+    xhr.setRequestHeader('Content-Type', file.type || 'image/jpeg');
+    xhr.upload.onprogress = (evt) => {
+      if (evt.lengthComputable && onProgress) {
+        onProgress(Math.round((evt.loaded / evt.total) * 100));
+      }
+    };
+    xhr.onload = () => {
+      if (xhr.status >= 200 && xhr.status < 300) {
+        onProgress?.(100);
+        resolve();
+      } else {
+        reject(new Error(`Image upload failed (${xhr.status})`));
+      }
+    };
+    xhr.onerror = () => reject(new Error('Network error while uploading image.'));
+    xhr.send(file);
   });
 }
 
@@ -95,6 +158,13 @@ export function createNmaVideo(
   return apiRequest<{ video: NmaVideo }>('/api/videos', {
     method: 'POST',
     body: payload,
+    token,
+  });
+}
+
+export function deleteNmaVideo(token: string, videoId: number) {
+  return apiRequest<{ deleted: boolean }>(`/api/videos/${videoId}`, {
+    method: 'DELETE',
     token,
   });
 }

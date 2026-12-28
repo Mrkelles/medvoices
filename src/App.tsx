@@ -113,9 +113,12 @@ function MainShell({
           <JournalPortal
             initialTab={journalTab}
             feeSchedule={config.feeSchedule}
+            posts={posts}
+            videos={videos}
             onContentCreated={async () => {
               await onRefreshContent();
             }}
+            onContentUpdated={onRefreshContent}
             onNotify={notify}
           />
         ) : (

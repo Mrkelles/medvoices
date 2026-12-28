@@ -10,7 +10,14 @@ export const ALLOWED_MANUSCRIPT_MIMES: Record<string, string> = {
   'application/vnd.openxmlformats-officedocument.wordprocessingml.document': '.docx',
 };
 
+export const ALLOWED_IMAGE_MIMES: Record<string, string> = {
+  'image/jpeg': '.jpg',
+  'image/png': '.png',
+  'image/webp': '.webp',
+};
+
 export const MAX_MANUSCRIPT_BYTES = 15 * 1024 * 1024; // 15 MB
+export const MAX_IMAGE_BYTES = 5 * 1024 * 1024; // 5 MB
 
 const PREVIEW_UPLOAD_DIR = path.resolve(process.cwd(), '.preview-uploads');
 
@@ -230,3 +237,105 @@ export function generateSeedSummaryPdf(params: {
   pdf += `trailer << /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xrefStart}\n%%EOF\n`;
   return Buffer.from(pdf, 'utf8');
 }
+
+export function validateImageMetadata(mime: string, sizeBytes: number): string | null {
+  if (!ALLOWED_IMAGE_MIMES[mime]) {
+    return 'Only JPEG (.jpg), PNG (.png), or WebP (.webp) images are accepted.';
+  }
+  if (!Number.isFinite(sizeBytes) || sizeBytes <= 0 || sizeBytes > MAX_IMAGE_BYTES) {
+    return 'Image file size must be between 1 byte and 5 MB.';
+  }
+  return null;
+}
+
+export async function createBlogImageUploadUrl(params: {
+  clerkUserId: string;
+  mime: string;
+  sizeBytes: number;
+}) {
+  const ext = ALLOWED_IMAGE_MIMES[params.mime] || '.jpg';
+  const fileName = `${crypto.randomUUID()}${ext}`;
+  const objectKey = `blog-images/${fileName}`;
+  const r2 = getR2Client();
+
+  if (r2) {
+    const command = new PutObjectCommand({
+      Bucket: r2.bucket,
+      Key: objectKey,
+      ContentType: params.mime,
+      ContentLength: params.sizeBytes,
+    });
+    const uploadUrl = await getSignedUrl(r2.client, command, { expiresIn: 300 });
+    const publicUrl = r2.publicUrl
+      ? `${r2.publicUrl.replace(/\/+$/, '')}/${objectKey}`
+      : `/api/media/blog/${fileName}`;
+    return {
+      mode: 'r2' as const,
+      objectKey,
+      publicUrl,
+      uploadUrl,
+      expiresIn: 300,
+    };
+  }
+
+  const { sessionSecret } = getEnvConfig();
+  const tokenPayload: PreviewUploadTokenPayload = {
+    objectKey,
+    mime: params.mime,
+    maxBytes: MAX_IMAGE_BYTES,
+    userId: params.clerkUserId,
+    exp: Date.now() + 300_000,
+  };
+  const encoded = Buffer.from(JSON.stringify(tokenPayload), 'utf8').toString('base64url');
+  const sig = crypto.createHmac('sha256', sessionSecret).update(encoded).digest('base64url');
+
+  return {
+    mode: 'preview' as const,
+    objectKey,
+    publicUrl: `/api/media/blog/${fileName}`,
+    uploadUrl: `/api/storage/preview-image-upload/${encoded}.${sig}`,
+    expiresIn: 300,
+  };
+}
+
+export async function readBlogImage(
+  fileName: string
+): Promise<{ buffer: Buffer; contentType: string } | null> {
+  if (!/^[a-f0-9-]+\.(jpg|jpeg|png|webp)$/i.test(fileName)) {
+    return null;
+  }
+  const objectKey = `blog-images/${fileName}`;
+  const ext = path.extname(fileName).toLowerCase();
+  const fallbackType =
+    ext === '.png' ? 'image/png' : ext === '.webp' ? 'image/webp' : 'image/jpeg';
+
+  const r2 = getR2Client();
+  if (r2) {
+    try {
+      const resp = await r2.client.send(
+        new GetObjectCommand({
+          Bucket: r2.bucket,
+          Key: objectKey,
+        })
+      );
+      if (!resp.Body) return null;
+      const bytes = await resp.Body.transformToByteArray();
+      return {
+        buffer: Buffer.from(bytes),
+        contentType: resp.ContentType || fallbackType,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  const targetPath = resolveSafePreviewPath(objectKey);
+  if (!targetPath || !fs.existsSync(targetPath)) {
+    return null;
+  }
+  return {
+    buffer: fs.readFileSync(targetPath),
+    contentType: fallbackType,
+  };
+}
+

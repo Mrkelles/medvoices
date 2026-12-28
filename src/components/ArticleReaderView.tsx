@@ -2,6 +2,7 @@ import { ArrowLeft } from 'lucide-react';
 import React, { useEffect, useState } from 'react';
 import type { EditorialPost } from '../types';
 import { PILLAR_LABELS, SECTION_LABELS } from '../types';
+import { SafeRichBlock } from './SafeRichContent';
 
 export function DocumentaryImage({
   src,
@@ -149,7 +150,7 @@ export function ArticleReaderView({
         <div className="mx-auto mt-10 max-w-2xl space-y-6 text-[17px] leading-[1.8] text-[#1C1917]">
           {post.bodyParagraphs.map((paragraph, idx) => (
             <React.Fragment key={idx}>
-              <p className={idx === 0 ? 'editorial-dropcap' : ''}>{paragraph}</p>
+              <SafeRichBlock block={paragraph} dropCap={idx === 0} />
               {idx === 0 && post.pullQuote && (
                 <blockquote className="my-10 border-y border-[#D6CEBE] py-6 text-center font-serif text-2xl italic leading-snug text-[#1C1917]">
                   “{post.pullQuote}”

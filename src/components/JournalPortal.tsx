@@ -41,7 +41,10 @@ export type JournalTab = 'archive' | 'submit' | 'submissions' | 'admin';
 interface JournalPortalProps {
   initialTab: JournalTab;
   feeSchedule: FeeScheduleEntry[];
+  posts: EditorialPost[];
+  videos: NmaVideo[];
   onContentCreated: (post?: EditorialPost, video?: NmaVideo) => Promise<void>;
+  onContentUpdated?: () => Promise<void>;
   onNotify: (msg: string) => void;
 }
 
@@ -62,7 +65,10 @@ const SUBMISSION_STATUS_TEXT: Record<SubmissionStatus, string> = {
 export function JournalPortal({
   initialTab,
   feeSchedule,
+  posts,
+  videos,
   onContentCreated,
+  onContentUpdated,
   onNotify,
 }: JournalPortalProps) {
   const { user, getToken, openBecomeAuthor, signOut } = useAppAuth();
@@ -981,11 +987,18 @@ export function JournalPortal({
         {tab === 'admin' && user?.isAdmin && (
           <EditorialDesk
             submissions={adminSubmissions}
+            posts={posts}
+            videos={videos}
             onSubmissionsUpdated={async () => {
               await loadAuthorData();
               await loadArchive();
             }}
-            onContentCreated={onContentCreated}
+            onContentUpdated={
+              onContentUpdated ||
+              (async () => {
+                await onContentCreated();
+              })
+            }
             onNotify={onNotify}
           />
         )}

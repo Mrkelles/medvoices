@@ -57,6 +57,21 @@ export interface CreatePostInput {
   featured?: boolean;
 }
 
+export interface UpdatePostInput {
+  title?: string;
+  section?: BlogSection;
+  subPillar?: DialoguePillar | null;
+  excerpt?: string;
+  bodyParagraphs?: string[];
+  pullQuote?: string | null;
+  authorName?: string;
+  authorCredentials?: string;
+  imageUrl?: string | null;
+  imageCaption?: string | null;
+  readingTime?: string;
+  featured?: boolean;
+}
+
 export interface CreateVideoInput {
   title: string;
   description: string;
@@ -118,6 +133,15 @@ class PreviewMemoryStore {
     return;
   }
 
+  async getSummaryCounts() {
+    return {
+      posts: this.posts.length,
+      nmaVideos: this.videos.length,
+      publishedJournals: this.submissions.filter((s) => s.status === 'published').length,
+      totalSubmissions: this.submissions.length,
+    };
+  }
+
   async upsertUser(input: UpsertUserInput): Promise<DbUser> {
     const now = new Date().toISOString();
     const existing = this.users.find((u) => u.clerkUserId === input.clerkUserId);
@@ -160,6 +184,9 @@ class PreviewMemoryStore {
   }
 
   async createPost(input: CreatePostInput): Promise<EditorialPost> {
+    if (input.featured) {
+      for (const p of this.posts) p.featured = false;
+    }
     const created: EditorialPost = {
       id: ++this.nextId,
       slug: slugify(input.title),
@@ -181,6 +208,35 @@ class PreviewMemoryStore {
     return created;
   }
 
+  async updatePost(id: number, input: UpdatePostInput): Promise<EditorialPost | null> {
+    const post = this.posts.find((p) => p.id === id);
+    if (!post) return null;
+    if (input.featured === true) {
+      for (const p of this.posts) {
+        if (p.id !== id) p.featured = false;
+      }
+    }
+    if (input.title !== undefined) post.title = input.title;
+    if (input.section !== undefined) post.section = input.section;
+    if (input.subPillar !== undefined) post.subPillar = input.subPillar;
+    if (input.excerpt !== undefined) post.excerpt = input.excerpt;
+    if (input.bodyParagraphs !== undefined) post.bodyParagraphs = input.bodyParagraphs;
+    if (input.pullQuote !== undefined) post.pullQuote = input.pullQuote;
+    if (input.authorName !== undefined) post.authorName = input.authorName;
+    if (input.authorCredentials !== undefined) post.authorCredentials = input.authorCredentials;
+    if (input.imageUrl !== undefined) post.imageUrl = input.imageUrl;
+    if (input.imageCaption !== undefined) post.imageCaption = input.imageCaption;
+    if (input.readingTime !== undefined) post.readingTime = input.readingTime;
+    if (input.featured !== undefined) post.featured = input.featured;
+    return post;
+  }
+
+  async deletePost(id: number): Promise<boolean> {
+    const before = this.posts.length;
+    this.posts = this.posts.filter((p) => p.id !== id);
+    return this.posts.length < before;
+  }
+
   async listNmaVideos(): Promise<NmaVideo[]> {
     return [...this.videos];
   }
@@ -198,6 +254,12 @@ class PreviewMemoryStore {
     };
     this.videos.unshift(created);
     return created;
+  }
+
+  async deleteNmaVideo(id: number): Promise<boolean> {
+    const before = this.videos.length;
+    this.videos = this.videos.filter((v) => v.id !== id);
+    return this.videos.length < before;
   }
 
   private attachLatestPayment(sub: JournalSubmission): JournalSubmission {
@@ -449,6 +511,23 @@ class NeonPostgresStore {
       );
     `;
 
+    await this.sql`
+      CREATE INDEX IF NOT EXISTS idx_posts_section_published
+        ON posts (section, published_at DESC);
+    `;
+    await this.sql`
+      CREATE INDEX IF NOT EXISTS idx_journal_submissions_status
+        ON journal_submissions (status, published_at DESC, created_at DESC);
+    `;
+    await this.sql`
+      CREATE INDEX IF NOT EXISTS idx_journal_submissions_clerk_user
+        ON journal_submissions (clerk_user_id);
+    `;
+    await this.sql`
+      CREATE INDEX IF NOT EXISTS idx_payments_submission_id
+        ON payments (submission_id, created_at DESC);
+    `;
+
     // Ensure all initial editorial posts exist (idempotent via unique slug)
     for (const p of SEED_POSTS) {
       await this.sql`
@@ -466,10 +545,11 @@ class NeonPostgresStore {
       `;
     }
 
-    // Seed NMA videos if empty
-    const existingVideos = await this.sql`SELECT COUNT(*)::int AS count FROM nma_videos`;
-    if ((existingVideos[0]?.count || 0) === 0) {
-      for (const v of SEED_NMA_VIDEOS) {
+    // Ensure default NMA TV broadcasts exist (deduplicated by title)
+    const existingVideoRows = await this.sql`SELECT title FROM nma_videos`;
+    const existingTitles = new Set(existingVideoRows.map((r) => String(r.title)));
+    for (const v of SEED_NMA_VIDEOS) {
+      if (!existingTitles.has(v.title)) {
         await this.sql`
           INSERT INTO nma_videos (title, description, series, duration, aired_at, thumbnail_url, video_url)
           VALUES (${v.title}, ${v.description}, ${v.series}, ${v.duration}, ${v.airedAt}, ${v.thumbnailUrl}, ${v.videoUrl})
@@ -477,28 +557,41 @@ class NeonPostgresStore {
       }
     }
 
-    // Seed published EJPHCM archive articles if empty
-    const existingSubs = await this.sql`SELECT COUNT(*)::int AS count FROM journal_submissions`;
-    if ((existingSubs[0]?.count || 0) === 0) {
-      for (const a of SEED_PUBLISHED_ARTICLES) {
-        await this.sql`
-          INSERT INTO journal_submissions (
-            accession_code, clerk_user_id, author_email, author_name, title, article_type,
-            authors_list, affiliations, abstract, keywords, conflict_of_interest,
-            r2_object_key, file_name, file_mime, file_size, status, editor_note,
-            volume, issue, pages, published_at, created_at, updated_at
-          ) VALUES (
-            ${a.accessionCode}, ${a.clerkUserId}, ${a.authorEmail}, ${a.authorName}, ${a.title},
-            ${a.articleType}, ${a.authorsList}, ${a.affiliations}, ${a.abstract}, ${a.keywords},
-            ${a.conflictOfInterest}, ${a.r2ObjectKey}, ${a.fileName}, ${a.fileMime}, ${a.fileSize},
-            ${a.status}, ${a.editorNote}, ${a.volume}, ${a.issue}, ${a.pages},
-            ${a.publishedAt}, ${a.createdAt}, ${a.updatedAt}
-          ) ON CONFLICT (accession_code) DO NOTHING
-        `;
-      }
+    // Ensure published EJPHCM archive articles exist (idempotent via unique accession_code)
+    for (const a of SEED_PUBLISHED_ARTICLES) {
+      await this.sql`
+        INSERT INTO journal_submissions (
+          accession_code, clerk_user_id, author_email, author_name, title, article_type,
+          authors_list, affiliations, abstract, keywords, conflict_of_interest,
+          r2_object_key, file_name, file_mime, file_size, status, editor_note,
+          volume, issue, pages, published_at, created_at, updated_at
+        ) VALUES (
+          ${a.accessionCode}, ${a.clerkUserId}, ${a.authorEmail}, ${a.authorName}, ${a.title},
+          ${a.articleType}, ${a.authorsList}, ${a.affiliations}, ${a.abstract}, ${a.keywords},
+          ${a.conflictOfInterest}, ${a.r2ObjectKey}, ${a.fileName}, ${a.fileMime}, ${a.fileSize},
+          ${a.status}, ${a.editorNote}, ${a.volume}, ${a.issue}, ${a.pages},
+          ${a.publishedAt}, ${a.createdAt}, ${a.updatedAt}
+        ) ON CONFLICT (accession_code) DO NOTHING
+      `;
     }
 
     this.initialized = true;
+  }
+
+  async getSummaryCounts() {
+    await this.init();
+    const [pRow] = await this.sql`SELECT COUNT(*)::int AS count FROM posts`;
+    const [vRow] = await this.sql`SELECT COUNT(*)::int AS count FROM nma_videos`;
+    const [pubRow] = await this.sql`
+      SELECT COUNT(*)::int AS count FROM journal_submissions WHERE status = 'published'
+    `;
+    const [allRow] = await this.sql`SELECT COUNT(*)::int AS count FROM journal_submissions`;
+    return {
+      posts: Number(pRow?.count || 0),
+      nmaVideos: Number(vRow?.count || 0),
+      publishedJournals: Number(pubRow?.count || 0),
+      totalSubmissions: Number(allRow?.count || 0),
+    };
   }
 
   private mapUser(r: Record<string, unknown>): DbUser {
@@ -632,6 +725,9 @@ class NeonPostgresStore {
 
   async createPost(input: CreatePostInput): Promise<EditorialPost> {
     await this.init();
+    if (input.featured) {
+      await this.sql`UPDATE posts SET featured = FALSE WHERE featured = TRUE`;
+    }
     const rows = await this.sql`
       INSERT INTO posts (
         slug, title, section, sub_pillar, excerpt, body_paragraphs, pull_quote,
@@ -645,6 +741,42 @@ class NeonPostgresStore {
       RETURNING *
     `;
     return this.mapPost(rows[0]);
+  }
+
+  async updatePost(id: number, input: UpdatePostInput): Promise<EditorialPost | null> {
+    await this.init();
+    const existingRows = await this.sql`SELECT * FROM posts WHERE id = ${id} LIMIT 1`;
+    if (!existingRows[0]) return null;
+    const current = this.mapPost(existingRows[0]);
+
+    if (input.featured === true) {
+      await this.sql`UPDATE posts SET featured = FALSE WHERE id <> ${id} AND featured = TRUE`;
+    }
+
+    const rows = await this.sql`
+      UPDATE posts
+      SET title = ${input.title ?? current.title},
+          section = ${input.section ?? current.section},
+          sub_pillar = ${input.subPillar !== undefined ? input.subPillar : current.subPillar},
+          excerpt = ${input.excerpt ?? current.excerpt},
+          body_paragraphs = ${JSON.stringify(input.bodyParagraphs ?? current.bodyParagraphs)}::jsonb,
+          pull_quote = ${input.pullQuote !== undefined ? input.pullQuote : current.pullQuote},
+          author_name = ${input.authorName ?? current.authorName},
+          author_credentials = ${input.authorCredentials ?? current.authorCredentials},
+          image_url = ${input.imageUrl !== undefined ? input.imageUrl : current.imageUrl},
+          image_caption = ${input.imageCaption !== undefined ? input.imageCaption : current.imageCaption},
+          reading_time = ${input.readingTime ?? current.readingTime},
+          featured = ${input.featured !== undefined ? input.featured : current.featured}
+      WHERE id = ${id}
+      RETURNING *
+    `;
+    return rows[0] ? this.mapPost(rows[0]) : null;
+  }
+
+  async deletePost(id: number): Promise<boolean> {
+    await this.init();
+    const rows = await this.sql`DELETE FROM posts WHERE id = ${id} RETURNING id`;
+    return rows.length > 0;
   }
 
   async listNmaVideos(): Promise<NmaVideo[]> {
@@ -680,6 +812,12 @@ class NeonPostgresStore {
       thumbnailUrl: r.thumbnail_url ? String(r.thumbnail_url) : null,
       videoUrl: String(r.video_url),
     };
+  }
+
+  async deleteNmaVideo(id: number): Promise<boolean> {
+    await this.init();
+    const rows = await this.sql`DELETE FROM nma_videos WHERE id = ${id} RETURNING id`;
+    return rows.length > 0;
   }
 
   private async hydratePayments(subs: Record<string, unknown>[]): Promise<JournalSubmission[]> {

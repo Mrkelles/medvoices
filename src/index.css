@@ -53,3 +53,17 @@
     animation-duration: 0.01ms !important;
   }
 }
+
+.clerk-editorial-embed .cl-cardBox,
+.clerk-editorial-embed .cl-card {
+  box-shadow: none;
+  border: 0;
+  background: transparent;
+  width: 100%;
+  max-width: 100%;
+}
+
+.clerk-editorial-embed .cl-headerTitle {
+  font-family: var(--font-serif);
+}
+

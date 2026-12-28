@@ -28,13 +28,22 @@ import {
   verifyPaystackTransaction,
 } from './server/payments.ts';
 import {
+  estimateReadingTime,
+  normalizeBodyBlocks,
+} from './server/sanitize.ts';
+import {
+  ALLOWED_IMAGE_MIMES,
   ALLOWED_MANUSCRIPT_MIMES,
+  createBlogImageUploadUrl,
   createDownloadUrl,
   createUploadUrl,
   generateSeedSummaryPdf,
+  MAX_IMAGE_BYTES,
   MAX_MANUSCRIPT_BYTES,
+  readBlogImage,
   resolveSafePreviewPath,
   savePreviewFile,
+  validateImageMetadata,
   validateManuscriptMetadata,
   verifyPreviewUploadToken,
 } from './server/storage.ts';
@@ -75,6 +84,16 @@ async function startServer() {
   const app = express();
   const PORT = 3000;
 
+  // Eagerly initialize schema & seed default blog/journal content when DATABASE_URL is configured
+  try {
+    await getDb().init();
+  } catch (err) {
+    console.error(
+      'Database initialization failed:',
+      err instanceof Error ? err.message : 'Unknown error'
+    );
+  }
+
   // Webhook routes MUST receive raw unparsed bodies before express.json()
   app.post(
     '/api/webhooks/clerk',
@@ -112,7 +131,43 @@ async function startServer() {
     }
   );
 
+  // Preview-mode binary blog image upload route before JSON parser
+  app.put(
+    '/api/storage/preview-image-upload/:token',
+    express.raw({ type: '*/*', limit: '6mb' }),
+    async (req, res) => {
+      const cfg = getEnvConfig();
+      if (cfg.r2AccountId && cfg.r2AccessKeyId) {
+        return res.status(403).json({ error: 'Preview upload disabled when R2 is configured.' });
+      }
+      const payload = verifyPreviewUploadToken(req.params.token);
+      if (!payload) {
+        return res.status(401).json({ error: 'Image upload token is invalid or expired.' });
+      }
+      const bodyBuf = Buffer.isBuffer(req.body) ? req.body : Buffer.from('');
+      if (bodyBuf.length === 0 || bodyBuf.length > MAX_IMAGE_BYTES) {
+        return res.status(400).json({ error: 'Uploaded image is empty or exceeds 5 MB.' });
+      }
+      const saved = await savePreviewFile(payload.objectKey, bodyBuf);
+      if (!saved) {
+        return res.status(400).json({ error: 'Invalid upload object key.' });
+      }
+      return res.status(200).json({ ok: true, objectKey: payload.objectKey });
+    }
+  );
+
   app.use(express.json({ limit: '2mb' }));
+
+  // Serve blog cover images uploaded to R2 (or preview dir) safely
+  app.get('/api/media/blog/:fileName', async (req, res) => {
+    const file = await readBlogImage(req.params.fileName);
+    if (!file) {
+      return res.status(404).send('Image not found');
+    }
+    res.setHeader('Content-Type', file.contentType);
+    res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+    return res.send(file.buffer);
+  });
 
   app.get('/api/health', (_req, res) => {
     res.json({ status: 'ok', integrations: getIntegrationStatus() });
@@ -198,6 +253,27 @@ async function startServer() {
     }
   });
 
+  app.post('/api/storage/blog-image-url', requireAdmin, async (req: AuthenticatedRequest, res) => {
+    try {
+      const body = req.body as { fileMime?: string; fileSize?: number };
+      const fileMime = String(body.fileMime || '');
+      const fileSize = Number(body.fileSize || 0);
+      const err = validateImageMetadata(fileMime, fileSize);
+      if (err || !ALLOWED_IMAGE_MIMES[fileMime]) {
+        return res.status(400).json({ error: err || 'Unsupported image format.' });
+      }
+      const signed = await createBlogImageUploadUrl({
+        clerkUserId: req.authUser!.clerkUserId,
+        mime: fileMime,
+        sizeBytes: fileSize,
+      });
+      res.json(signed);
+    } catch (err) {
+      console.error(err);
+      res.status(500).json({ error: 'Unable to prepare image upload.' });
+    }
+  });
+
   app.post('/api/posts', requireAdmin, async (req: AuthenticatedRequest, res) => {
     try {
       const body = req.body as {
@@ -205,21 +281,28 @@ async function startServer() {
         section?: BlogSection;
         subPillar?: DialoguePillar | null;
         excerpt?: string;
+        bodyHtml?: string;
         bodyText?: string;
         pullQuote?: string;
         authorName?: string;
         authorCredentials?: string;
+        imageUrl?: string | null;
+        imageCaption?: string | null;
         readingTime?: string;
+        featured?: boolean;
       };
 
       const title = String(body.title || '').trim();
       const excerpt = String(body.excerpt || '').trim();
-      const bodyText = String(body.bodyText || '').trim();
+      const bodyParagraphs = normalizeBodyBlocks({
+        bodyHtml: body.bodyHtml,
+        bodyText: body.bodyText,
+      });
       const authorName = String(body.authorName || req.authUser?.fullName || '').trim();
       const authorCredentials = String(body.authorCredentials || '').trim();
 
-      if (!title || !excerpt || !bodyText || !body.section || !VALID_SECTIONS.has(body.section)) {
-        return res.status(400).json({ error: 'Title, section, excerpt, and article text are required.' });
+      if (!title || !excerpt || bodyParagraphs.length === 0 || !body.section || !VALID_SECTIONS.has(body.section)) {
+        return res.status(400).json({ error: 'Title, section, excerpt, and article content are required.' });
       }
 
       const subPillar =
@@ -229,11 +312,6 @@ async function startServer() {
             ? 'dialogue'
             : null;
 
-      const bodyParagraphs = bodyText
-        .split(/\n{2,}/)
-        .map((p) => p.trim())
-        .filter(Boolean);
-
       const defaultDialogueImages: Record<DialoguePillar, string> = {
         community_engagement: '/src/assets/images/pillar_community_engagement_1798382035969.jpg',
         advocacy: '/src/assets/images/pillar_advocacy_forum_1798382036644.jpg',
@@ -242,23 +320,147 @@ async function startServer() {
           '/src/assets/images/pillar_community_mobilization_1798384365372.jpg',
       };
 
+      let safeImageUrl: string | null = null;
+      if (body.imageUrl) {
+        const candidate = String(body.imageUrl).trim();
+        if (
+          candidate.startsWith('/api/media/blog/') ||
+          candidate.startsWith('/src/assets/images/') ||
+          isSafeHttpUrl(candidate)
+        ) {
+          safeImageUrl = candidate;
+        }
+      } else if (subPillar) {
+        safeImageUrl = defaultDialogueImages[subPillar];
+      }
+
       const post = await getDb().createPost({
         title,
         section: body.section,
         subPillar,
         excerpt,
-        bodyParagraphs: bodyParagraphs.length > 0 ? bodyParagraphs : [bodyText],
+        bodyParagraphs,
         pullQuote: body.pullQuote ? String(body.pullQuote).trim() : null,
         authorName: authorName || 'EJPHCM Editorial Desk',
         authorCredentials: authorCredentials || 'Department of Public Health and Community Medicine',
-        imageUrl: subPillar ? defaultDialogueImages[subPillar] : null,
-        readingTime: String(body.readingTime || '5 min read').trim(),
+        imageUrl: safeImageUrl,
+        imageCaption: body.imageCaption ? String(body.imageCaption).trim() : null,
+        readingTime: String(body.readingTime || '').trim() || estimateReadingTime(bodyParagraphs),
+        featured: Boolean(body.featured),
       });
 
       res.status(201).json({ post });
     } catch (err) {
       console.error(err);
       res.status(500).json({ error: 'Unable to publish editorial post.' });
+    }
+  });
+
+  app.patch('/api/posts/:id', requireAdmin, async (req: AuthenticatedRequest, res) => {
+    try {
+      const id = Number(req.params.id);
+      if (!Number.isInteger(id) || id <= 0) {
+        return res.status(400).json({ error: 'Invalid post ID.' });
+      }
+      const body = req.body as {
+        title?: string;
+        section?: BlogSection;
+        subPillar?: DialoguePillar | null;
+        excerpt?: string;
+        bodyHtml?: string;
+        bodyText?: string;
+        pullQuote?: string | null;
+        authorName?: string;
+        authorCredentials?: string;
+        imageUrl?: string | null;
+        imageCaption?: string | null;
+        readingTime?: string;
+        featured?: boolean;
+      };
+
+      const updates: Parameters<ReturnType<typeof getDb>['updatePost']>[1] = {};
+      if (body.title !== undefined) updates.title = String(body.title).trim();
+      if (body.section !== undefined) {
+        if (!VALID_SECTIONS.has(body.section)) {
+          return res.status(400).json({ error: 'Invalid section.' });
+        }
+        updates.section = body.section;
+        updates.subPillar =
+          body.section === 'dialogue'
+            ? body.subPillar && VALID_PILLARS.has(body.subPillar)
+              ? body.subPillar
+              : 'dialogue'
+            : null;
+      } else if (body.subPillar !== undefined) {
+        updates.subPillar = body.subPillar && VALID_PILLARS.has(body.subPillar) ? body.subPillar : null;
+      }
+      if (body.excerpt !== undefined) updates.excerpt = String(body.excerpt).trim();
+      if (body.bodyHtml !== undefined || body.bodyText !== undefined) {
+        const blocks = normalizeBodyBlocks({ bodyHtml: body.bodyHtml, bodyText: body.bodyText });
+        if (blocks.length === 0) {
+          return res.status(400).json({ error: 'Article content cannot be empty.' });
+        }
+        updates.bodyParagraphs = blocks;
+        if (!body.readingTime) {
+          updates.readingTime = estimateReadingTime(blocks);
+        }
+      }
+      if (body.pullQuote !== undefined) {
+        updates.pullQuote = body.pullQuote ? String(body.pullQuote).trim() : null;
+      }
+      if (body.authorName !== undefined) updates.authorName = String(body.authorName).trim();
+      if (body.authorCredentials !== undefined) {
+        updates.authorCredentials = String(body.authorCredentials).trim();
+      }
+      if (body.imageUrl !== undefined) {
+        if (body.imageUrl === null || body.imageUrl === '') {
+          updates.imageUrl = null;
+        } else {
+          const candidate = String(body.imageUrl).trim();
+          if (
+            candidate.startsWith('/api/media/blog/') ||
+            candidate.startsWith('/src/assets/images/') ||
+            isSafeHttpUrl(candidate)
+          ) {
+            updates.imageUrl = candidate;
+          }
+        }
+      }
+      if (body.imageCaption !== undefined) {
+        updates.imageCaption = body.imageCaption ? String(body.imageCaption).trim() : null;
+      }
+      if (body.readingTime !== undefined && String(body.readingTime).trim()) {
+        updates.readingTime = String(body.readingTime).trim();
+      }
+      if (body.featured !== undefined) {
+        updates.featured = Boolean(body.featured);
+      }
+
+      const post = await getDb().updatePost(id, updates);
+      if (!post) {
+        return res.status(404).json({ error: 'Blog post not found.' });
+      }
+      res.json({ post });
+    } catch (err) {
+      console.error(err);
+      res.status(500).json({ error: 'Unable to update editorial post.' });
+    }
+  });
+
+  app.delete('/api/posts/:id', requireAdmin, async (req, res) => {
+    try {
+      const id = Number(req.params.id);
+      if (!Number.isInteger(id) || id <= 0) {
+        return res.status(400).json({ error: 'Invalid post ID.' });
+      }
+      const deleted = await getDb().deletePost(id);
+      if (!deleted) {
+        return res.status(404).json({ error: 'Blog post not found.' });
+      }
+      res.json({ deleted: true });
+    } catch (err) {
+      console.error(err);
+      res.status(500).json({ error: 'Unable to delete blog post.' });
     }
   });
 
@@ -303,6 +505,23 @@ async function startServer() {
     } catch (err) {
       console.error(err);
       res.status(500).json({ error: 'Unable to add NMA TV broadcast.' });
+    }
+  });
+
+  app.delete('/api/videos/:id', requireAdmin, async (req, res) => {
+    try {
+      const id = Number(req.params.id);
+      if (!Number.isInteger(id) || id <= 0) {
+        return res.status(400).json({ error: 'Invalid broadcast ID.' });
+      }
+      const deleted = await getDb().deleteNmaVideo(id);
+      if (!deleted) {
+        return res.status(404).json({ error: 'Broadcast not found.' });
+      }
+      res.json({ deleted: true });
+    } catch (err) {
+      console.error(err);
+      res.status(500).json({ error: 'Unable to delete broadcast.' });
     }
   });
 
