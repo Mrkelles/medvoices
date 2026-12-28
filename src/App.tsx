@@ -32,11 +32,13 @@ function MainShell({
   config,
   posts,
   videos,
+  loadError,
   onRefreshContent,
 }: {
   config: AppConfigResponse;
   posts: EditorialPost[];
   videos: NmaVideo[];
+  loadError: string | null;
   onRefreshContent: () => Promise<void>;
 }) {
   const { user, openBecomeAuthor } = useAppAuth();
@@ -102,6 +104,24 @@ function MainShell({
       />
 
       <main className="flex-1">
+        {loadError && (
+          <div className="border-b border-[#9A3412]/30 bg-[#9A3412]/5 px-4 py-3">
+            <div className="mx-auto flex max-w-[1200px] flex-wrap items-center justify-between gap-3 sm:px-6 lg:px-8 text-xs">
+              <p className="font-medium text-[#9A3412]">
+                Unable to load database records: {loadError}
+              </p>
+              <button
+                type="button"
+                onClick={() => {
+                  void onRefreshContent();
+                }}
+                className="bg-[#9A3412] px-3 py-1.5 text-xs font-semibold text-[#FCFBF8] hover:bg-[#7C2D12]"
+              >
+                Retry
+              </button>
+            </div>
+          </div>
+        )}
         {readingPost ? (
           <ArticleReaderView
             post={readingPost}
@@ -193,9 +213,11 @@ export default function App() {
   });
   const [posts, setPosts] = useState<EditorialPost[]>([]);
   const [videos, setVideos] = useState<NmaVideo[]>([]);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [ready, setReady] = useState(false);
 
   const loadAll = useCallback(async () => {
+    setLoadError(null);
     try {
       const [cfgRes, postsRes, vidsRes] = await Promise.all([
         fetchAppConfig(),
@@ -203,10 +225,11 @@ export default function App() {
         fetchNmaVideos(),
       ]);
       setConfig(cfgRes);
-      setPosts(postsRes.posts);
-      setVideos(vidsRes.videos);
+      setPosts(Array.isArray(postsRes.posts) ? postsRes.posts : []);
+      setVideos(Array.isArray(vidsRes.videos) ? vidsRes.videos : []);
     } catch (err) {
       console.error('Failed to load initial data:', err);
+      setLoadError(err instanceof Error ? err.message : 'Database API unavailable.');
     } finally {
       setReady(true);
     }
@@ -230,6 +253,7 @@ export default function App() {
         config={config}
         posts={posts}
         videos={videos}
+        loadError={loadError}
         onRefreshContent={loadAll}
       />
     </AuthBridge>

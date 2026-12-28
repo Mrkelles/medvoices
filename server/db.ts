@@ -409,6 +409,7 @@ class PreviewMemoryStore {
 class NeonPostgresStore {
   private sql;
   private initialized = false;
+  private initPromise: Promise<void> | null = null;
 
   constructor(databaseUrl: string) {
     this.sql = neon(databaseUrl);
@@ -416,7 +417,16 @@ class NeonPostgresStore {
 
   async init() {
     if (this.initialized) return;
+    if (!this.initPromise) {
+      this.initPromise = this.runInit().catch((err) => {
+        this.initPromise = null;
+        throw err;
+      });
+    }
+    await this.initPromise;
+  }
 
+  private async runInit() {
     await this.sql`
       CREATE TABLE IF NOT EXISTS users (
         id SERIAL PRIMARY KEY,
@@ -528,28 +538,28 @@ class NeonPostgresStore {
         ON payments (submission_id, created_at DESC);
     `;
 
-    // Ensure all initial editorial posts exist (idempotent via unique slug)
-    for (const p of SEED_POSTS) {
-      await this.sql`
-        INSERT INTO posts (
-          slug, title, section, sub_pillar, excerpt, body_paragraphs, pull_quote,
-          author_name, author_credentials, image_url, image_caption, reading_time, featured, published_at
-        ) VALUES (
-          ${p.slug}, ${p.title}, ${p.section}, ${p.subPillar}, ${p.excerpt},
-          ${JSON.stringify(p.bodyParagraphs)}::jsonb, ${p.pullQuote},
-          ${p.authorName}, ${p.authorCredentials}, ${p.imageUrl}, ${p.imageCaption},
-          ${p.readingTime}, ${p.featured}, ${p.publishedAt}
-        ) ON CONFLICT (slug) DO UPDATE SET
-          image_url = COALESCE(posts.image_url, EXCLUDED.image_url),
-          image_caption = COALESCE(posts.image_caption, EXCLUDED.image_caption)
-      `;
+    // Seed initial editorial posts only when the posts table is empty
+    const [postCountRow] = await this.sql`SELECT COUNT(*)::int AS count FROM posts`;
+    if (Number(postCountRow?.count || 0) === 0) {
+      for (const p of SEED_POSTS) {
+        await this.sql`
+          INSERT INTO posts (
+            slug, title, section, sub_pillar, excerpt, body_paragraphs, pull_quote,
+            author_name, author_credentials, image_url, image_caption, reading_time, featured, published_at
+          ) VALUES (
+            ${p.slug}, ${p.title}, ${p.section}, ${p.subPillar}, ${p.excerpt},
+            ${JSON.stringify(p.bodyParagraphs)}::jsonb, ${p.pullQuote},
+            ${p.authorName}, ${p.authorCredentials}, ${p.imageUrl}, ${p.imageCaption},
+            ${p.readingTime}, ${p.featured}, ${p.publishedAt}
+          ) ON CONFLICT (slug) DO NOTHING
+        `;
+      }
     }
 
-    // Ensure default NMA TV broadcasts exist (deduplicated by title)
-    const existingVideoRows = await this.sql`SELECT title FROM nma_videos`;
-    const existingTitles = new Set(existingVideoRows.map((r) => String(r.title)));
-    for (const v of SEED_NMA_VIDEOS) {
-      if (!existingTitles.has(v.title)) {
+    // Seed NMA TV broadcasts only when nma_videos is empty
+    const [videoCountRow] = await this.sql`SELECT COUNT(*)::int AS count FROM nma_videos`;
+    if (Number(videoCountRow?.count || 0) === 0) {
+      for (const v of SEED_NMA_VIDEOS) {
         await this.sql`
           INSERT INTO nma_videos (title, description, series, duration, aired_at, thumbnail_url, video_url)
           VALUES (${v.title}, ${v.description}, ${v.series}, ${v.duration}, ${v.airedAt}, ${v.thumbnailUrl}, ${v.videoUrl})
@@ -557,22 +567,25 @@ class NeonPostgresStore {
       }
     }
 
-    // Ensure published EJPHCM archive articles exist (idempotent via unique accession_code)
-    for (const a of SEED_PUBLISHED_ARTICLES) {
-      await this.sql`
-        INSERT INTO journal_submissions (
-          accession_code, clerk_user_id, author_email, author_name, title, article_type,
-          authors_list, affiliations, abstract, keywords, conflict_of_interest,
-          r2_object_key, file_name, file_mime, file_size, status, editor_note,
-          volume, issue, pages, published_at, created_at, updated_at
-        ) VALUES (
-          ${a.accessionCode}, ${a.clerkUserId}, ${a.authorEmail}, ${a.authorName}, ${a.title},
-          ${a.articleType}, ${a.authorsList}, ${a.affiliations}, ${a.abstract}, ${a.keywords},
-          ${a.conflictOfInterest}, ${a.r2ObjectKey}, ${a.fileName}, ${a.fileMime}, ${a.fileSize},
-          ${a.status}, ${a.editorNote}, ${a.volume}, ${a.issue}, ${a.pages},
-          ${a.publishedAt}, ${a.createdAt}, ${a.updatedAt}
-        ) ON CONFLICT (accession_code) DO NOTHING
-      `;
+    // Seed published EJPHCM archive articles only when journal_submissions is empty
+    const [subCountRow] = await this.sql`SELECT COUNT(*)::int AS count FROM journal_submissions`;
+    if (Number(subCountRow?.count || 0) === 0) {
+      for (const a of SEED_PUBLISHED_ARTICLES) {
+        await this.sql`
+          INSERT INTO journal_submissions (
+            accession_code, clerk_user_id, author_email, author_name, title, article_type,
+            authors_list, affiliations, abstract, keywords, conflict_of_interest,
+            r2_object_key, file_name, file_mime, file_size, status, editor_note,
+            volume, issue, pages, published_at, created_at, updated_at
+          ) VALUES (
+            ${a.accessionCode}, ${a.clerkUserId}, ${a.authorEmail}, ${a.authorName}, ${a.title},
+            ${a.articleType}, ${a.authorsList}, ${a.affiliations}, ${a.abstract}, ${a.keywords},
+            ${a.conflictOfInterest}, ${a.r2ObjectKey}, ${a.fileName}, ${a.fileMime}, ${a.fileSize},
+            ${a.status}, ${a.editorNote}, ${a.volume}, ${a.issue}, ${a.pages},
+            ${a.publishedAt}, ${a.createdAt}, ${a.updatedAt}
+          ) ON CONFLICT (accession_code) DO NOTHING
+        `;
+      }
     }
 
     this.initialized = true;
